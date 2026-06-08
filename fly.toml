@@ -1,0 +1,43 @@
+# Configuración de Fly.io para el relay de S.S.S.
+#
+# Cómo desplegar la primera vez (te lo guío en chat, no lo corras todavía):
+#   1. Instalar flyctl:   iwr https://fly.io/install.ps1 -useb | iex   (Windows)
+#                         curl -L https://fly.io/install.sh | sh       (Mac/Linux)
+#   2. flyctl auth signup    (o "auth login" si ya tienes cuenta)
+#   3. flyctl launch --no-deploy --name shs-relay --region mia
+#   4. flyctl secrets set SUPABASE_URL=... SUPABASE_SERVICE_ROLE_KEY=... RELAY_INTERNAL_SECRET=...
+#   5. flyctl deploy
+
+app = "shs-relay"
+primary_region = "mia"   # Miami: latencia decente a Latinoamérica y USA. Cámbialo si quieres.
+
+[build]
+
+[env]
+  PORT = "8080"
+  JOB_TIMEOUT_MS = "1800000"   # 30 minutos
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"   # Importante: nunca apagar, así los agentes mantienen su WebSocket vivo
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "connections"
+    hard_limit = 1000
+    soft_limit = 800
+
+  # WebSocket-friendly: NO timeout corto en HTTP
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/health"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory = "256mb"   # Suficiente para cientos de WebSockets ociosos
