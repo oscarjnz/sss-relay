@@ -20,7 +20,9 @@ module.exports = {
       instances: 1,
       exec_mode: "fork",
       max_memory_restart: "150M",
-      node_args: "--max-old-space-size=128",
+      // --env-file carga /var/www/relay/.env automáticamente (Node >= 20.6).
+      // Sin esto, process.env.SUPABASE_URL queda undefined cuando PM2 arranca el proceso.
+      node_args: "--env-file=/var/www/relay/.env --max-old-space-size=128",
       env: {
         NODE_ENV: "production",
         PORT: 8080,
