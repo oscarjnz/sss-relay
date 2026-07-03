@@ -72,3 +72,32 @@ export function listOnlineForUser(userId: string): string[] {
 export function countAll(): number {
   return byAgentId.size;
 }
+
+/**
+ * Cierra y elimina los agentes que no dan señales de vida hace más de `maxIdleMs`.
+ *
+ * Por qué hace falta: en una conexión half-open (el usuario cierra la laptop,
+ * el Wi-Fi cae sin FIN limpio) el evento `close` puede no dispararse nunca, y
+ * `ws.readyState` sigue reportando OPEN. Sin esto, el agente muerto queda
+ * "online" para siempre y los jobs que se le despachan se pierden en silencio
+ * hasta que expira el timeout del job (30 min). El ping cada 30s actualiza
+ * `lastSeenAt` vía pong; si pasan >maxIdleMs sin pong, lo damos por muerto.
+ *
+ * Devuelve cuántos agentes se reaparon (para logging).
+ */
+export function reapStale(maxIdleMs: number): number {
+  const now = Date.now();
+  let reaped = 0;
+  for (const [agentId, entry] of byAgentId) {
+    if (now - entry.lastSeenAt.getTime() > maxIdleMs) {
+      try {
+        entry.ws.terminate();
+      } catch {
+        /* noop */
+      }
+      byAgentId.delete(agentId);
+      reaped++;
+    }
+  }
+  return reaped;
+}

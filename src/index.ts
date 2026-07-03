@@ -215,7 +215,12 @@ const httpServer = createServer(async (req, res) => {
 
 /* ─── WebSocket server (para los agentes) ─── */
 
-const wss = new WebSocketServer({ noServer: true });
+// maxPayload: los mensajes del agente son JSON pequeño (el rawOutput ya viene
+// capado por el propio agente muy por debajo de esto). Sin este limite, la
+// libreria ws acepta hasta 100MB por frame, y un solo frame gigante podria
+// tumbar por OOM la instancia de 256MB en Fly.io.
+const MAX_WS_PAYLOAD = Number(process.env["RELAY_MAX_WS_PAYLOAD"] ?? 4 * 1024 * 1024);
+const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
 
 httpServer.on("upgrade", async (req, socket, head) => {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -262,64 +267,76 @@ wss.on("connection", async (ws: WebSocket, req: IncomingMessage, auth: { agentId
 
     registry.touch(auth.agentId);
 
-    switch (msg.type) {
-      case "hello": {
-        const system = (msg["system"] && typeof msg["system"] === "object" ? msg["system"] : null) as Record<string, unknown> | null;
-        const agentVersion = (msg["agentVersion"] as string | undefined) ?? null;
-        await markAgentOnline(auth.agentId, system, agentVersion, ip);
-        ws.send(JSON.stringify({ type: "ack", message: "Conectado al relay" }));
-        break;
+    // TODO lo que sigue va dentro de un try/catch: un rechazo de Supabase o un
+    // msg con forma inesperada NO puede convertirse en unhandled rejection,
+    // porque Node mataria TODO el proceso del relay y tumbaria a cada agente
+    // conectado a la vez. Un mensaje malo de un agente solo se lo lleva a él.
+    try {
+      switch (msg.type) {
+        case "hello": {
+          const system = (msg["system"] && typeof msg["system"] === "object" ? msg["system"] : null) as Record<string, unknown> | null;
+          const agentVersion = (msg["agentVersion"] as string | undefined) ?? null;
+          await markAgentOnline(auth.agentId, system, agentVersion, ip);
+          ws.send(JSON.stringify({ type: "ack", message: "Conectado al relay" }));
+          break;
+        }
+
+        case "pong":
+          // Heartbeat lógico (independiente del WS ping/pong nativo)
+          break;
+
+        case "scan_progress": {
+          const jobId = msg["jobId"] as string;
+          // No persistimos cada línea — sería ruido. El backend principal puede polleear el job.
+          // Si en el futuro queremos streaming en vivo al UI, lo enviamos por canal Realtime de Supabase.
+          // .eq("agent_id", ...) evita que un agente toque jobs que no son suyos (IDOR).
+          await supabase
+            .from("scan_jobs")
+            .update({ status: "running" })
+            .eq("id", jobId)
+            .eq("agent_id", auth.agentId)
+            .eq("status", "dispatched"); // solo el primer progress lo mueve a running
+          break;
+        }
+
+        case "scan_result": {
+          const jobId = msg["jobId"] as string;
+          const rawOutput = String(msg["rawOutput"] ?? "").slice(0, 200_000);
+          const durationMs = Number(msg["durationMs"] ?? 0);
+          await supabase
+            .from("scan_jobs")
+            .update({
+              status: "done",
+              raw_output: rawOutput,
+              duration_ms: durationMs,
+              finished_at: new Date().toISOString(),
+            })
+            .eq("id", jobId)
+            .eq("agent_id", auth.agentId);
+          console.log(`[ws] Job ${jobId} terminado (${durationMs}ms, ${rawOutput.length}b)`);
+          break;
+        }
+
+        case "scan_error": {
+          const jobId = msg["jobId"] as string;
+          const message = String(msg["message"] ?? "Error desconocido").slice(0, 1000);
+          await supabase
+            .from("scan_jobs")
+            .update({
+              status: "failed",
+              error_message: message,
+              finished_at: new Date().toISOString(),
+            })
+            .eq("id", jobId)
+            .eq("agent_id", auth.agentId);
+          break;
+        }
+
+        default:
+          console.warn(`[ws] Tipo de mensaje desconocido: ${msg.type}`);
       }
-
-      case "pong":
-        // Heartbeat lógico (independiente del WS ping/pong nativo)
-        break;
-
-      case "scan_progress": {
-        const jobId = msg["jobId"] as string;
-        // No persistimos cada línea — sería ruido. El backend principal puede polleear el job.
-        // Si en el futuro queremos streaming en vivo al UI, lo enviamos por canal Realtime de Supabase.
-        await supabase
-          .from("scan_jobs")
-          .update({ status: "running" })
-          .eq("id", jobId)
-          .eq("status", "dispatched"); // solo el primer progress lo mueve a running
-        break;
-      }
-
-      case "scan_result": {
-        const jobId = msg["jobId"] as string;
-        const rawOutput = String(msg["rawOutput"] ?? "").slice(0, 200_000);
-        const durationMs = Number(msg["durationMs"] ?? 0);
-        await supabase
-          .from("scan_jobs")
-          .update({
-            status: "done",
-            raw_output: rawOutput,
-            duration_ms: durationMs,
-            finished_at: new Date().toISOString(),
-          })
-          .eq("id", jobId);
-        console.log(`[ws] Job ${jobId} terminado (${durationMs}ms, ${rawOutput.length}b)`);
-        break;
-      }
-
-      case "scan_error": {
-        const jobId = msg["jobId"] as string;
-        const message = String(msg["message"] ?? "Error desconocido").slice(0, 1000);
-        await supabase
-          .from("scan_jobs")
-          .update({
-            status: "failed",
-            error_message: message,
-            finished_at: new Date().toISOString(),
-          })
-          .eq("id", jobId);
-        break;
-      }
-
-      default:
-        console.warn(`[ws] Tipo de mensaje desconocido: ${msg.type}`);
+    } catch (err) {
+      console.error(`[ws] Error procesando mensaje '${msg.type}' de ${auth.agentId}:`, err instanceof Error ? err.message : err);
     }
   });
 
@@ -335,6 +352,17 @@ wss.on("connection", async (ws: WebSocket, req: IncomingMessage, auth: { agentId
   });
 });
 
+/* ─── Reaper de agentes muertos ─── */
+// El ping nativo se manda cada 30s y el pong refresca lastSeenAt. Si pasan
+// 90s sin señal, la conexión está half-open: la cerramos para no dejar
+// "fantasmas online" a los que despachar jobs que se perderían.
+const REAP_IDLE_MS = Number(process.env["RELAY_REAP_IDLE_MS"] ?? 90_000);
+const reaper = setInterval(() => {
+  const n = registry.reapStale(REAP_IDLE_MS);
+  if (n > 0) console.log(`[reaper] ${n} agente(s) sin señal reapado(s)`);
+}, 30_000);
+reaper.unref();
+
 /* ─── Arranque ─── */
 
 httpServer.listen(PORT, () => {
@@ -348,6 +376,7 @@ httpServer.listen(PORT, () => {
 
 const shutdown = () => {
   console.log("Cerrando relay…");
+  clearInterval(reaper);
   for (const ws of wss.clients) {
     try { ws.close(1001, "Server shutting down"); } catch { /* noop */ }
   }
